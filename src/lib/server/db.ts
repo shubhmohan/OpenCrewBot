@@ -1,16 +1,26 @@
-// App storage: bots, rooms, and the chat transcript the UI shows. Mastra keeps
-// its own store (mastra.db) for each bot's model-facing thread history.
+// App storage: bots, rooms, chat transcripts, skills, task plans, approvals,
+// audit logs, scheduled workflows, memory provenance, and usage ledger.
 import { createClient, type Client } from "@libsql/client";
 import { APP_DB_URL } from "./config";
-import type { Bot, ChatMessage, ConversationId, Room } from "@/lib/shared/types";
+import type {
+  ApprovalRequest,
+  AuditLogEntry,
+  Bot,
+  ChatMessage,
+  ConversationId,
+  MemoryProvenance,
+  Room,
+  ScheduledWorkflow,
+  ScheduleRun,
+  Skill,
+  TaskPlan,
+  UsageRecord,
+} from "@/lib/shared/types";
 
-// Cached across hot reloads, together with the file it points at, so a
-// changed database path opens a fresh connection instead of reusing one
-// bound to a file that has moved.
 const g = globalThis as unknown as { __opencrewbotDb?: { url: string; schema?: number; client: Promise<Client> } };
 
-/** Bump when a table is added, so a hot-reloaded server re-runs the CREATE statements. */
-const SCHEMA_VERSION = 2;
+/** Bump when tables are added so a hot-reloaded server runs CREATE IF NOT EXISTS. */
+const SCHEMA_VERSION = 3;
 
 async function open(): Promise<Client> {
   const db = createClient({ url: APP_DB_URL });
@@ -31,6 +41,44 @@ async function open(): Promise<Client> {
         generation INTEGER NOT NULL DEFAULT 0,
         last_read_at TEXT
       )`,
+      "CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
+      `CREATE TABLE IF NOT EXISTS task_plans (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`,
+      "CREATE INDEX IF NOT EXISTS task_plans_by_conv ON task_plans (conversation_id, updated_at)",
+      `CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`,
+      "CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
+      `CREATE TABLE IF NOT EXISTS schedule_runs (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS memory_provenance (
+        id TEXT PRIMARY KEY,
+        scope_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS usage_ledger (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      )`,
     ],
     "write",
   );
@@ -40,7 +88,6 @@ async function open(): Promise<Client> {
 export function db(): Promise<Client> {
   const cached = g.__opencrewbotDb;
   if (cached?.url === APP_DB_URL && cached.schema === SCHEMA_VERSION) return cached.client;
-  // Close the old connection (an older build cached the bare promise).
   const stale = cached && "client" in cached ? cached.client : (cached as unknown as Promise<Client> | undefined);
   void stale?.then((c) => c.close()).catch(() => {});
   const client = open();
@@ -64,11 +111,26 @@ export async function setSetting(key: string, value: unknown): Promise<void> {
 
 // ── bots ────────────────────────────────────────────────────────────────
 
-/** Fill in fields added after a bot was saved, so older rows keep working. */
 function normalizeBot(raw: Bot): Bot {
   return {
     ...raw,
     connections: raw.connections ?? [],
+    skills: raw.skills ?? [],
+    tools: {
+      webSearch: raw.tools?.webSearch ?? true,
+      memory: raw.tools?.memory ?? true,
+      codeMode: raw.tools?.codeMode ?? false,
+      browser: raw.tools?.browser ?? false,
+      askUser: raw.tools?.askUser ?? true,
+      workspaceTools: raw.tools?.workspaceTools ?? true,
+    },
+    controlledLimits: raw.controlledLimits ?? {
+      maxToolCallsPerTurn: 6,
+      allowReadTools: true,
+      allowMemoryWrites: true,
+      allowWorkspaceWrites: true,
+      allowExternalWrites: false,
+    },
   };
 }
 
@@ -144,7 +206,6 @@ export async function clearMessages(conversationId: ConversationId): Promise<voi
   await (await db()).execute({ sql: "DELETE FROM messages WHERE conversation_id = ?", args: [conversationId] });
 }
 
-/** The newest message per conversation, for sidebar previews. */
 export async function lastMessages(): Promise<Map<ConversationId, ChatMessage>> {
   const rows = await (await db()).execute(
     `SELECT m.data FROM messages m
@@ -177,7 +238,6 @@ export async function markRead(conversationId: ConversationId): Promise<void> {
   });
 }
 
-/** Bumped by "Clear chat" so each bot starts a fresh model-side thread. */
 export async function conversationGeneration(conversationId: ConversationId): Promise<number> {
   const rows = await (await db()).execute({
     sql: "SELECT generation FROM conversations WHERE id = ?",
@@ -193,4 +253,175 @@ export async function bumpGeneration(conversationId: ConversationId): Promise<nu
     args: [conversationId],
   });
   return conversationGeneration(conversationId);
+}
+
+// ── skills ──────────────────────────────────────────────────────────────
+
+export async function listSkills(): Promise<Skill[]> {
+  const rows = await (await db()).execute("SELECT data FROM skills");
+  return rows.rows
+    .map((r) => JSON.parse(String(r.data)) as Skill)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function getSkill(id: string): Promise<Skill | null> {
+  const rows = await (await db()).execute({ sql: "SELECT data FROM skills WHERE id = ?", args: [id] });
+  return rows.rows[0] ? (JSON.parse(String(rows.rows[0].data)) as Skill) : null;
+}
+
+export async function saveSkill(skill: Skill): Promise<void> {
+  await (await db()).execute({
+    sql: "INSERT INTO skills (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+    args: [skill.id, JSON.stringify(skill)],
+  });
+}
+
+export async function deleteSkillRow(id: string): Promise<void> {
+  await (await db()).execute({ sql: "DELETE FROM skills WHERE id = ?", args: [id] });
+}
+
+// ── task plans (Module A & D) ───────────────────────────────────────────
+
+export async function saveTaskPlan(plan: TaskPlan): Promise<void> {
+  await (await db()).execute({
+    sql: `INSERT INTO task_plans (id, conversation_id, status, updated_at, data) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at, data = excluded.data`,
+    args: [plan.id, plan.conversationId, plan.status, plan.updatedAt, JSON.stringify(plan)],
+  });
+}
+
+export async function getTaskPlan(id: string): Promise<TaskPlan | null> {
+  const rows = await (await db()).execute({ sql: "SELECT data FROM task_plans WHERE id = ?", args: [id] });
+  return rows.rows[0] ? (JSON.parse(String(rows.rows[0].data)) as TaskPlan) : null;
+}
+
+export async function listTaskPlans(limit = 50): Promise<TaskPlan[]> {
+  const rows = await (await db()).execute({
+    sql: "SELECT data FROM task_plans ORDER BY updated_at DESC LIMIT ?",
+    args: [limit],
+  });
+  return rows.rows.map((r) => JSON.parse(String(r.data)) as TaskPlan);
+}
+
+// ── approvals & audit logs (Module G) ───────────────────────────────────
+
+export async function saveApproval(req: ApprovalRequest): Promise<void> {
+  await (await db()).execute({
+    sql: `INSERT INTO approvals (id, status, created_at, data) VALUES (?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET status = excluded.status, data = excluded.data`,
+    args: [req.id, req.status, req.createdAt, JSON.stringify(req)],
+  });
+}
+
+export async function getApproval(id: string): Promise<ApprovalRequest | null> {
+  const rows = await (await db()).execute({ sql: "SELECT data FROM approvals WHERE id = ?", args: [id] });
+  return rows.rows[0] ? (JSON.parse(String(rows.rows[0].data)) as ApprovalRequest) : null;
+}
+
+export async function listApprovals(limit = 100): Promise<ApprovalRequest[]> {
+  const rows = await (await db()).execute({
+    sql: "SELECT data FROM approvals ORDER BY created_at DESC LIMIT ?",
+    args: [limit],
+  });
+  return rows.rows.map((r) => JSON.parse(String(r.data)) as ApprovalRequest);
+}
+
+export async function saveAuditLog(entry: AuditLogEntry): Promise<void> {
+  await (await db()).execute({
+    sql: "INSERT INTO audit_logs (id, created_at, data) VALUES (?, ?, ?)",
+    args: [entry.id, entry.createdAt, JSON.stringify(entry)],
+  });
+}
+
+export async function listAuditLogs(limit = 150): Promise<AuditLogEntry[]> {
+  const rows = await (await db()).execute({
+    sql: "SELECT data FROM audit_logs ORDER BY created_at DESC LIMIT ?",
+    args: [limit],
+  });
+  return rows.rows.map((r) => JSON.parse(String(r.data)) as AuditLogEntry);
+}
+
+// ── scheduled workflows (Module I) ──────────────────────────────────────
+
+export async function saveSchedule(wf: ScheduledWorkflow): Promise<void> {
+  await (await db()).execute({
+    sql: "INSERT INTO schedules (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+    args: [wf.id, JSON.stringify(wf)],
+  });
+}
+
+export async function getSchedule(id: string): Promise<ScheduledWorkflow | null> {
+  const rows = await (await db()).execute({ sql: "SELECT data FROM schedules WHERE id = ?", args: [id] });
+  return rows.rows[0] ? (JSON.parse(String(rows.rows[0].data)) as ScheduledWorkflow) : null;
+}
+
+export async function listSchedules(): Promise<ScheduledWorkflow[]> {
+  const rows = await (await db()).execute("SELECT data FROM schedules");
+  return rows.rows
+    .map((r) => JSON.parse(String(r.data)) as ScheduledWorkflow)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+export async function deleteScheduleRow(id: string): Promise<void> {
+  await (await db()).execute({ sql: "DELETE FROM schedules WHERE id = ?", args: [id] });
+}
+
+export async function saveScheduleRun(run: ScheduleRun): Promise<void> {
+  await (await db()).execute({
+    sql: `INSERT INTO schedule_runs (id, schedule_id, started_at, data) VALUES (?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
+    args: [run.id, run.scheduleId, run.startedAt, JSON.stringify(run)],
+  });
+}
+
+export async function listScheduleRuns(scheduleId?: string, limit = 50): Promise<ScheduleRun[]> {
+  const rows = scheduleId
+    ? await (await db()).execute({
+        sql: "SELECT data FROM schedule_runs WHERE schedule_id = ? ORDER BY started_at DESC LIMIT ?",
+        args: [scheduleId, limit],
+      })
+    : await (await db()).execute({
+        sql: "SELECT data FROM schedule_runs ORDER BY started_at DESC LIMIT ?",
+        args: [limit],
+      });
+  return rows.rows.map((r) => JSON.parse(String(r.data)) as ScheduleRun);
+}
+
+// ── memory provenance (Module E) ────────────────────────────────────────
+
+export async function saveMemoryProvenance(entry: MemoryProvenance): Promise<void> {
+  await (await db()).execute({
+    sql: "INSERT INTO memory_provenance (id, scope_key, created_at, data) VALUES (?, ?, ?, ?)",
+    args: [entry.id, entry.scopeKey, entry.createdAt, JSON.stringify(entry)],
+  });
+}
+
+export async function listMemoryProvenance(scopeKey?: string, limit = 100): Promise<MemoryProvenance[]> {
+  const rows = scopeKey
+    ? await (await db()).execute({
+        sql: "SELECT data FROM memory_provenance WHERE scope_key = ? ORDER BY created_at DESC LIMIT ?",
+        args: [scopeKey, limit],
+      })
+    : await (await db()).execute({
+        sql: "SELECT data FROM memory_provenance ORDER BY created_at DESC LIMIT ?",
+        args: [limit],
+      });
+  return rows.rows.map((r) => JSON.parse(String(r.data)) as MemoryProvenance);
+}
+
+// ── usage & cost ledger (Module J) ──────────────────────────────────────
+
+export async function saveUsageRecord(record: UsageRecord): Promise<void> {
+  await (await db()).execute({
+    sql: "INSERT INTO usage_ledger (id, created_at, data) VALUES (?, ?, ?)",
+    args: [record.id, record.createdAt, JSON.stringify(record)],
+  });
+}
+
+export async function listUsageRecords(limit = 200): Promise<UsageRecord[]> {
+  const rows = await (await db()).execute({
+    sql: "SELECT data FROM usage_ledger ORDER BY created_at DESC LIMIT ?",
+    args: [limit],
+  });
+  return rows.rows.map((r) => JSON.parse(String(r.data)) as UsageRecord);
 }

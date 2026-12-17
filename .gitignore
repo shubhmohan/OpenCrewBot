@@ -47,4 +47,5 @@ next-env.d.ts
 !.env.example
 .gstack/
 
-
+.vscode
+.env

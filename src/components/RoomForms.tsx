@@ -107,9 +107,10 @@ export function RoomForm({ room, onDone }: { room?: Room; onDone?: (room: Room) 
             value={form.responder}
             onChange={(v) => set("responder", v)}
             options={[
-              { value: "auto", label: "Auto", hint: state.status?.keys.jev ? "Jev picks." : "Jev picks (needs key)." },
+              { value: "auto", label: "Auto", hint: "Chief of Staff / Jev routes intelligently." },
+              { value: "chief_of_staff", label: "Chief", hint: "Decomposes into a parallel DAG task plan." },
               { value: "lead", label: "Lead", hint: "The lead answers." },
-              { value: "everyone", label: "Everyone", hint: "Each bot answers." },
+              { value: "everyone", label: "Everyone", hint: "Each bot answers in parallel." },
             ]}
           />
         </Field>

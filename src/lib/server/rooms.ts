@@ -1,12 +1,16 @@
-// Group rooms: decide who answers, give each bot the part of the room it
-// hasn't seen, and let a bot hand off to a teammate by @mentioning them.
+// Group rooms (Module C): decide who answers, support Chief of Staff orchestration,
+// parallel multi-responder execution, structured peer collaboration, shared room
+// memory, and loop/cycle prevention.
 import type { Bot, ChatMessage, Room, RouteNote } from "@/lib/shared/types";
 import { listBots, listMessages } from "./db";
+import { runChiefOfStaffGoal } from "./chief-of-staff";
 import { pickResponders } from "./jev";
+import { appendScopedMemory } from "./memory-files";
 import { runTurn, stopEpochOf } from "./runtime";
 
-/** How many bot-to-bot @mention hops one message from the person can start. */
-const MAX_HANDOFF_DEPTH = 2;
+/** How many bot-to-bot @mention hops one message can trigger, plus cycle cap. */
+const MAX_HANDOFF_DEPTH = 3;
+const MAX_ROOM_TURNS_PER_MESSAGE = 6;
 
 export function roomConversationId(roomId: string) {
   return `room:${roomId}`;
@@ -30,7 +34,6 @@ function authorName(message: ChatMessage, bots: Map<string, Bot>): string {
   return bots.get(message.botId ?? "")?.name ?? "A former member";
 }
 
-/** Everything in the room since this bot last spoke (at most the last 30 lines). */
 function catchUp(history: ChatMessage[], bot: Bot, bots: Map<string, Bot>): string[] {
   let start = 0;
   for (let i = history.length - 1; i >= 0; i--) {
@@ -56,33 +59,49 @@ function roomPrompt(room: Room, bot: Bot, members: Bot[], lines: string[], hando
     `New in the room since your last message:\n${lines.join("\n") || "(nothing new)"}`,
     "---",
     handoff
-      ? `A teammate @mentioned you. Do the part they asked of you, as ${bot.name}.`
+      ? `A teammate @mentioned you to collaborate (research, challenge, verify, or draft). Do your part as ${bot.name}.`
       : `Reply to the latest message as ${bot.name}.`,
-    "Add only your part; don't repeat what teammates already said. To hand something to a teammate, @mention their handle.",
+    "Add only your specialized contribution; don't repeat teammates. You may @mention a teammate to hand off, challenge, or request verification, or use memory_shared_write to save room findings.",
   ].join("\n\n");
+}
+
+function isComplexOrchestrationRequest(room: Room, text: string): boolean {
+  if (room.responder === "chief_of_staff") return true;
+  if (room.responder !== "auto") return false;
+  if (/@(everyone|all)\b/i.test(text)) return false;
+  const hasExplicitMention = /@[a-z0-9_-]+/i.test(text);
+  if (hasExplicitMention && !/@atlas\b/i.test(text)) return false;
+  return (
+    text.length > 90 ||
+    /\b(plan|orchestrate|research.*and|competitor|campaign|30-day|spreadsheet|sales.*bottleneck|inspect.*repo|development plan|create.*workflow|comprehensive|full report)\b/i.test(
+      text,
+    )
+  );
 }
 
 async function decideResponders(room: Room, members: Bot[], text: string, history: ChatMessage[], bots: Map<string, Bot>) {
   const lead = members.find((b) => b.id === room.leadId) ?? members[0];
   if (/@(everyone|all)\b/i.test(text) || room.responder === "everyone") {
-    return { bots: members, route: { by: "everyone" } as RouteNote };
+    return { bots: members, route: { by: "everyone" } as RouteNote, parallel: true };
   }
   const mentioned = mentionsIn(text, members);
-  if (mentioned.length) return { bots: mentioned, route: { by: "mention" } as RouteNote };
+  if (mentioned.length) return { bots: mentioned, route: { by: "mention" } as RouteNote, parallel: mentioned.length > 1 };
   if (room.responder === "auto") {
     const lines = history.slice(-9, -1).map((m) => `${authorName(m, bots)}: ${messageText(m).slice(0, 300)}`);
     const pick = await pickResponders(room, members, lines, text);
     if (pick) {
+      const pickedBots = members.filter((b) => pick.botIds.includes(b.id));
       return {
-        bots: members.filter((b) => pick.botIds.includes(b.id)),
+        bots: pickedBots,
         route: { by: "jev", confidence: pick.confidence } as RouteNote,
+        parallel: pickedBots.length > 1,
       };
     }
   }
-  return { bots: lead ? [lead] : [], route: { by: "lead" } as RouteNote };
+  return { bots: lead ? [lead] : [], route: { by: "lead" } as RouteNote, parallel: false };
 }
 
-/** Handle the person's new room message: route it, then run each responder in turn. */
+/** Handle a user's room message: Chief of Staff DAG orchestration OR parallel/sequential room turns with cycle guards. */
 export async function runRoom(room: Room, userMessage: ChatMessage): Promise<void> {
   const allBots = await listBots();
   const bots = new Map(allBots.map((b) => [b.id, b]));
@@ -90,13 +109,58 @@ export async function runRoom(room: Room, userMessage: ChatMessage): Promise<voi
   if (!members.length) return;
 
   const conversationId = roomConversationId(room.id);
+  const text = messageText(userMessage);
+
+  // Route complex multi-step requests through the Chief of Staff Execution Engine (Module A + D)
+  if (isComplexOrchestrationRequest(room, text)) {
+    const chief = members.find((b) => b.id === room.leadId) ?? members[0];
+    await runChiefOfStaffGoal({
+      conversationId,
+      goal: text,
+      chiefBotId: chief?.id,
+      postToTranscript: true,
+      waitForCompletion: true,
+    });
+    return;
+  }
+
   const epoch = stopEpochOf(conversationId);
   const history = await listMessages(conversationId, 60);
-  const { bots: responders, route } = await decideResponders(room, members, messageText(userMessage), history, bots);
+  const { bots: responders, route, parallel } = await decideResponders(room, members, text, history, bots);
 
-  const queue: Array<{ bot: Bot; route: RouteNote; depth: number }> = responders.map((bot) => ({ bot, route, depth: 0 }));
-  while (queue.length && stopEpochOf(conversationId) === epoch) {
+  // Run initial responders in parallel when multiple bots are addressed
+  if (parallel && responders.length > 1) {
+    const transcript = await listMessages(conversationId, 60);
+    await Promise.all(
+      responders.map((bot) =>
+        stopEpochOf(conversationId) === epoch
+          ? runTurn({
+              bot,
+              conversationId,
+              content: roomPrompt(room, bot, members, catchUp(transcript, bot, bots), false),
+              route,
+            })
+          : Promise.resolve(null),
+      ),
+    );
+    appendScopedMemory(`room:${room.id}`, `Parallel collaboration (${responders.map((b) => b.name).join(", ")}) on: ${text.slice(0, 140)}`, {
+      why: "Room collaboration summary",
+      source: "room",
+    });
+    return;
+  }
+
+  const queue: Array<{ bot: Bot; route: RouteNote; depth: number; fromBotId?: string }> = responders.map((bot) => ({
+    bot,
+    route,
+    depth: 0,
+  }));
+  const visitedEdges = new Set<string>();
+  let totalTurns = 0;
+
+  while (queue.length && stopEpochOf(conversationId) === epoch && totalTurns < MAX_ROOM_TURNS_PER_MESSAGE) {
     const { bot, route: note, depth } = queue.shift()!;
+    totalTurns += 1;
     const transcript = await listMessages(conversationId, 60);
     const reply = await runTurn({
       bot,
@@ -106,8 +170,14 @@ export async function runRoom(room: Room, userMessage: ChatMessage): Promise<voi
     });
     if (!reply || reply.status !== "done" || depth >= MAX_HANDOFF_DEPTH) continue;
     for (const next of mentionsIn(messageText(reply), members)) {
-      if (next.id === bot.id || queue.some((q) => q.bot.id === next.id)) continue;
-      queue.push({ bot: next, route: { by: "handoff" }, depth: depth + 1 });
+      if (next.id === bot.id) continue;
+      // Cycle guard: prevent A->B->A infinite delegation loops
+      const reverseEdge = `${next.id}->${bot.id}`;
+      const forwardEdge = `${bot.id}->${next.id}`;
+      if (visitedEdges.has(forwardEdge) || visitedEdges.has(reverseEdge)) continue;
+      if (queue.some((q) => q.bot.id === next.id)) continue;
+      visitedEdges.add(forwardEdge);
+      queue.push({ bot: next, route: { by: "handoff" }, depth: depth + 1, fromBotId: bot.id });
     }
   }
 }

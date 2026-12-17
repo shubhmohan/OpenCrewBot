@@ -1,0 +1,31 @@
+lead_id,product_line,segment,channel,stage,lead_date,deal_value_usd,counselor,outcome,days_in_funnel,drop_reason
+MU-1001,Aspirations,Class 11 Students,Instagram Ads,Converted,2026-10-02,180,Riya,won,9,
+MU-1002,Aspirations,Class 11 Students,Instagram Ads,Demo Scheduled,2026-10-03,180,Riya,lost,18,Counselor follow-up delay
+MU-1003,Aspirations,Class 11 Students,School Workshop,Converted,2026-10-04,180,Arjun,won,6,
+MU-1004,Aspirations,Class 12 Students,YouTube Search,Proposal Sent,2026-10-05,220,Karan,lost,21,Price sensitivity
+MU-1005,Aspirations,Class 11 Students,Organic SEO,Converted,2026-10-06,180,Riya,won,8,
+MU-1006,Study Abroad,UG Applications,Google Search,Converted,2026-10-07,1850,Meera,won,24,
+MU-1007,Study Abroad,UG Applications,Google Search,Counseling Call,2026-10-08,1850,Meera,lost,19,No scholarship clarity
+MU-1008,Study Abroad,PG / Masters,LinkedIn Outreach,Converted,2026-10-09,2400,Vikram,won,27,
+MU-1009,Study Abroad,PG / Masters,Instagram Ads,Lead Captured,2026-10-10,2400,Karan,lost,5,Unqualified lead
+MU-1010,Study Abroad,UG Applications,Referral,Converted,2026-10-11,1850,Meera,won,14,
+MU-1011,School Partnerships,Tier-1 Private Schools,Direct Outreach,Converted,2026-10-12,7500,Ananya,won,32,
+MU-1012,School Partnerships,Tier-1 Private Schools,LinkedIn Outreach,Proposal Sent,2026-10-13,7500,Ananya,open,28,Procurement review
+MU-1013,School Partnerships,Tier-2 Private Schools,Direct Outreach,Demo Scheduled,2026-10-14,4200,Vikram,lost,35,Lack of localized counselor support
+MU-1014,School Partnerships,Tier-1 Private Schools,Education Expo,Converted,2026-10-15,8200,Ananya,won,29,
+MU-1015,Aspirations,Class 11 Students,School Workshop,Converted,2026-10-16,180,Arjun,won,7,
+MU-1016,Aspirations,Class 11 Students,Instagram Ads,Lead Captured,2026-10-17,180,Karan,lost,4,Incomplete onboarding form
+MU-1017,Aspirations,Class 12 Students,Referral,Converted,2026-10-18,220,Riya,won,5,
+MU-1018,Study Abroad,UG Applications,Education Expo,Converted,2026-10-19,1950,Meera,won,20,
+MU-1019,Study Abroad,PG / Masters,Google Search,Proposal Sent,2026-10-20,2500,Vikram,lost,26,Competitor discount
+MU-1020,Study Abroad,UG Applications,Instagram Ads,Demo Scheduled,2026-10-21,1850,Karan,lost,15,Counselor follow-up delay
+MU-1021,School Partnerships,Tier-2 Private Schools,Referral,Converted,2026-10-22,4800,Ananya,won,22,
+MU-1022,Aspirations,Class 11 Students,YouTube Search,Demo Scheduled,2026-10-23,180,Arjun,lost,14,Parent alignment needed
+MU-1023,Aspirations,Class 11 Students,Organic SEO,Converted,2026-10-24,180,Riya,won,9,
+MU-1024,Study Abroad,PG / Masters,Referral,Converted,2026-10-25,2600,Vikram,won,18,
+MU-1025,School Partnerships,Tier-1 Private Schools,Direct Outreach,Proposal Sent,2026-10-26,7800,Ananya,open,19,Annual budget cycle
+MU-1026,Aspirations,Class 11 Students,School Workshop,Demo Scheduled,2026-10-27,180,Arjun,lost,12,Parent alignment needed
+MU-1027,Study Abroad,UG Applications,Google Search,Proposal Sent,2026-10-28,1900,Meera,lost,23,No scholarship clarity
+MU-1028,Aspirations,Class 12 Students,Instagram Ads,Lead Captured,2026-10-29,220,Karan,lost,3,Incomplete onboarding form
+MU-1029,School Partnerships,Tier-1 Private Schools,Referral,Converted,2026-10-30,8500,Ananya,won,21,
+MU-1030,Study Abroad,PG / Masters,LinkedIn Outreach,Counseling Call,2026-10-31,2400,Vikram,lost,17,Slow document verification

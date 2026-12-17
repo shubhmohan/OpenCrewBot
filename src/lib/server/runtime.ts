@@ -12,9 +12,10 @@ import type { Bot, ChatMessage, ConversationId, Part, RouteNote } from "@/lib/sh
 import { MASTRA_DB_URL, OWNER_ID, isMock } from "./config";
 import { conversationGeneration, getBot, saveMessage } from "./db";
 import { publish } from "./bus";
-import { costUsd, findModel } from "./models";
+import { costUsd, findModel, recordUsage, resolveModelRoute } from "./models";
 import { createMockModel } from "./mock-model";
 import { announceLiveView, createSession, releaseSession } from "./browserbase";
+import { recordAudit } from "./approvals";
 import { buildConnectorTools, connectionsVersion } from "./connectors";
 import { systemPrompt } from "./prompt";
 import { buildTools, toolCategory, toolLabel, toolPreview, toolSources } from "./tools";
@@ -102,7 +103,10 @@ async function buildRuntime(bot: Bot): Promise<BotRuntime> {
     id: `bot-${bot.id}`,
     name: bot.name,
     instructions: () => systemPrompt(holder.bot, capabilities, builtIn.instructions),
-    model: isMock() ? createMockModel(bot.name) : () => `nebius/${holder.bot.model}`,
+    model: () => {
+      const route = resolveModelRoute(holder.bot);
+      return route.isMock ? createMockModel(holder.bot.name, holder.bot.id) : (route.mastraSpec as never);
+    },
     tools: { ...connectors.tools, ...builtIn.tools },
     memory,
   });
@@ -168,9 +172,11 @@ async function sessionFor(bot: Bot, conversationId: ConversationId): Promise<Ses
   await session.permissions.setForCategory({ category: "read", policy: "allow" });
   await session.permissions.setForCategory({ category: "edit", policy: "allow" });
   await session.permissions.setForCategory({ category: "other", policy: "allow" });
-  // Connected apps and MCP servers act on real accounts: ask first unless the bot has full access.
-  await session.permissions.setForCategory({ category: "mcp", policy: bot.approval === "full" ? "allow" : "ask" });
-  await session.permissions.setForCategory({ category: "execute", policy: bot.approval === "full" ? "allow" : "ask" });
+  // Connected apps and MCP servers act on real accounts:
+  // Full Access allows autonomously; Controlled Access allows reads/edits within limits; Ask First gates external/execute actions.
+  const externalPolicy = bot.approval === "full" ? "allow" : "ask";
+  await session.permissions.setForCategory({ category: "mcp", policy: externalPolicy });
+  await session.permissions.setForCategory({ category: "execute", policy: externalPolicy });
   state.sessions.set(k, session);
   return session;
 }
@@ -209,6 +215,7 @@ class TurnFolder {
   finished = false;
 
   constructor(conversationId: ConversationId, bot: Bot, route?: RouteNote) {
+    const resolved = resolveModelRoute(bot);
     this.message = {
       id: randomUUID(),
       conversationId,
@@ -217,7 +224,8 @@ class TurnFolder {
       createdAt: new Date().toISOString(),
       status: "streaming",
       parts: [],
-      model: isMock() ? "mock" : bot.model,
+      model: resolved.isMock ? "mock" : resolved.modelId,
+      provider: resolved.provider,
       route,
     };
   }
@@ -347,7 +355,18 @@ class TurnFolder {
       const model = await findModel(this.message.model ?? "");
       this.message.usage = { input: this.input, output: this.output, costUsd: costUsd(model, this.input, this.output) };
     } else {
-      this.message.usage = { input: this.input, output: this.output, costUsd: null };
+      this.message.usage = { input: this.input, output: this.output, costUsd: 0 };
+    }
+    if (this.input > 0 || this.output > 0) {
+      const bot = this.message.botId ? await getBot(this.message.botId) : null;
+      await recordUsage({
+        botId: this.message.botId ?? "unknown",
+        botName: bot?.name ?? "Agent",
+        model: this.message.model ?? "mock",
+        provider: this.message.provider ?? "mock",
+        inputTokens: this.input,
+        outputTokens: this.output,
+      }).catch(() => {});
     }
     await saveMessage(this.message);
     publish({ type: "message", message: this.message });
@@ -412,6 +431,16 @@ async function executeTurn({ bot, conversationId, content, route }: TurnRequest)
 export async function respondToApproval(conversationId: ConversationId, botId: string, toolCallId: string, approve: boolean) {
   const session = state.sessions.get(key(conversationId, botId));
   if (!session) throw new Error("That request is no longer waiting. The bot may have restarted.");
+  const bot = await getBot(botId);
+  await recordAudit({
+    botId,
+    botName: bot?.name ?? botId,
+    toolName: toolCallId,
+    permissionMode: bot?.approval ?? "ask",
+    decision: approve ? "approved" : "rejected",
+    actionPreview: `In-chat tool approval (${toolCallId}) in ${conversationId}`,
+    executed: approve,
+  }).catch(() => {});
   await session.respondToToolApproval({ toolCallId, decision: approve ? "approve" : "decline" });
 }
 

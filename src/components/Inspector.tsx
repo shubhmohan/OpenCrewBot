@@ -83,11 +83,12 @@ function Card({ title, children }: { title: string; children: ReactNode }) {
 }
 
 const TOOL_LABELS: Record<keyof Bot["tools"], string> = {
-  webSearch: "Web search",
+  webSearch: "Web search & fetch",
   memory: "Memory",
   codeMode: "Code mode",
   browser: "Browser",
   askUser: "Asks questions",
+  workspaceTools: "Workspace & repo tools",
 };
 
 /** Which connected apps and MCP servers this bot may use. */
@@ -195,8 +196,21 @@ function BotDetails({ bot }: { bot: Bot }) {
         ) : (
           <p className="text-[13.5px] text-mute">No tools. It only chats.</p>
         )}
-        {bot.tools.browser && (
-          <p className="mt-2.5 text-[12.5px] text-mute">{bot.approval === "full" ? "Full access: browses without asking." : "Asks before each browser action."}</p>
+        <p className="mt-2.5 text-[12.5px] text-mute">
+          {bot.approval === "full"
+            ? "Full access: acts autonomously (audited)."
+            : bot.approval === "controlled"
+              ? "Controlled access: reads & workspace tools run within limits; external writes ask."
+              : "Ask first: external & sensitive actions wait for human approval."}
+        </p>
+        {bot.skills?.length > 0 && (
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {bot.skills.map((s) => (
+              <span key={s} className="rounded-full bg-accent-soft px-2 py-0.5 text-[11.5px] text-[#8db4ff]">
+                skill:{s}
+              </span>
+            ))}
+          </div>
         )}
       </Card>
       <BotConnections bot={bot} />

@@ -20,8 +20,11 @@ function blankBot(defaultModel: string): BotInput {
     emoji: "",
     color: BOT_COLORS[Math.floor(Math.random() * BOT_COLORS.length)],
     model: defaultModel,
-    tools: { webSearch: true, memory: true, codeMode: false, browser: false, askUser: true },
-    approval: "ask",
+    fallbackModel: "deepseek-ai/DeepSeek-V4.1-Flash",
+    tools: { webSearch: true, memory: true, codeMode: false, browser: false, askUser: true, workspaceTools: true },
+    skills: [],
+    expectedOutput: "",
+    approval: "controlled",
     pinned: false,
   };
 }
@@ -179,16 +182,41 @@ export function BotForm({ bot, onDone }: { bot?: Bot; onDone?: (bot: Bot) => voi
               onChange={(v) => setTool("browser", v)}
             />
             <Toggle label="Ask me questions" hint="Can pause and ask you with a card in chat." checked={form.tools.askUser} onChange={(v) => setTool("askUser", v)} />
+            <Toggle
+              label="Workspace & repo tools"
+              hint="CSV spreadsheet analysis, GitHub repo inspection, live web fetch, and artifact writer."
+              checked={form.tools.workspaceTools ?? true}
+              onChange={(v) => setTool("workspaceTools", v)}
+            />
           </div>
         </div>
 
-        <Field label="Approval">
+        <Field label="Expected output format" hint="Optional deliverable format guideline for this agent.">
+          <input
+            className={inputClass}
+            value={form.expectedOutput ?? ""}
+            onChange={(e) => set("expectedOutput", e.target.value)}
+            placeholder="Executive summary, Markdown comparison table, and prioritized next steps."
+          />
+        </Field>
+
+        <Field label="Fallback model" hint="Used automatically if primary provider is unavailable.">
+          <input
+            className={inputClass}
+            value={form.fallbackModel ?? ""}
+            onChange={(e) => set("fallbackModel", e.target.value)}
+            placeholder="deepseek-ai/DeepSeek-V4.1-Flash"
+          />
+        </Field>
+
+        <Field label="Approval & Autonomy">
           <Segmented
             value={form.approval}
             onChange={(v) => set("approval", v)}
             options={[
-              { value: "ask", label: "Ask first", hint: "Browser actions wait for your OK." },
-              { value: "full", label: "Full access", hint: "Acts without asking." },
+              { value: "ask", label: "Ask first", hint: "Every external/sensitive action waits for approval." },
+              { value: "controlled", label: "Controlled", hint: "Reads & workspace tools auto-run within limits; external writes ask." },
+              { value: "full", label: "Full access", hint: "Executes permitted actions autonomously (audited)." },
             ]}
           />
         </Field>
@@ -218,9 +246,52 @@ export function BotForm({ bot, onDone }: { bot?: Bot; onDone?: (bot: Bot) => voi
   );
 }
 
+function NaturalLanguageAgentFactory({ onDone }: { onDone: () => void }) {
+  const { open, toast } = useApp();
+  const [prompt, setPrompt] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  const generate = async () => {
+    if (!prompt.trim()) return;
+    setCreating(true);
+    try {
+      const { bot } = await api.createBotFromPrompt(prompt.trim());
+      toast(`Created ${bot.name} (${bot.title}) dynamically — ready in chats and rooms.`);
+      open(`dm:${bot.id}`);
+      onDone();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Couldn't generate agent.");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  return (
+    <div className="mb-6 rounded-2xl bg-raised p-4 ring-1 ring-line">
+      <h3 className="text-[13.5px] font-medium text-ink">Dynamic Agent Factory (Natural Language)</h3>
+      <p className="mt-1 text-[12px] text-mute">
+        Describe the specialist you need — OpenCrewBot configures name, role, persona, model, skills, memory, permissions, and output format immediately.
+      </p>
+      <textarea
+        className={clsx(inputClass, "mt-2.5 min-h-20 resize-y text-[13px]")}
+        placeholder="e.g. Create a Study Abroad Admissions Strategist named Maya with Data Analysis and Email Drafting skills, Controlled Access, and JSON + table output"
+        value={prompt}
+        onChange={(e) => setPrompt(e.target.value)}
+      />
+      <div className="mt-2.5 flex justify-end">
+        <Button size="sm" variant="primary" disabled={creating || !prompt.trim()} onClick={() => void generate()}>
+          {creating ? "Generating…" : "Generate Agent"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function NewBotDrawer({ onClose }: { onClose: () => void }) {
   return (
-    <Drawer title="New bot" onClose={onClose}>
+    <Drawer title="New bot · Agent Factory" onClose={onClose}>
+      <NaturalLanguageAgentFactory onDone={onClose} />
+      <div className="mb-4 border-t border-line pt-4 text-[12px] font-medium text-faint uppercase">Or configure manually</div>
       <BotForm onDone={onClose} />
     </Drawer>
   );

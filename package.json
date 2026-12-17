@@ -5,9 +5,10 @@
   "license": "MIT",
   "scripts": {
     "dev": "next dev -H 127.0.0.1",
-    "build": "next build",
+    "build": "next build --webpack",
     "start": "next start -H 127.0.0.1",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node scripts/verify-e2e.mjs"
   },
   "dependencies": {
     "@composio/core": "^0.23.0",

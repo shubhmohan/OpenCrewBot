@@ -104,9 +104,13 @@ function TopBar({ bot, room, members, running }: { bot?: Bot; room?: Room; membe
 function EmptyState({ bot, room, members, onPick }: { bot?: Bot; room?: Room; members: Bot[]; onPick: (text: string) => void }) {
   const suggestions = bot
     ? bot.tools.webSearch
-      ? ["What's new in open-source LLMs this week?", "remember that I prefer short answers", "Compare three vector databases for a small app"]
-      : ["Draft a short launch post for my project", "remember that I write in a casual tone", "ask me something"]
-    : ["Plan a launch for next Friday", "@everyone introduce yourselves", "Research our top 3 competitors and draft a summary"];
+      ? ["Research MeetUniversity competitors and pricing", "remember that I prefer bullet-point summaries", "Analyse the MeetUniversity sales spreadsheet"]
+      : ["Create a Class 11 Aspirations 30-day campaign", "remember that I write in a casual tone", "ask me something"]
+    : [
+        "Research the competitive landscape for MeetUniversity and build a consolidated report",
+        "Analyse the MeetUniversity sales spreadsheet for conversion bottlenecks and segment revenue",
+        "Inspect GitHub repository Studio1-OSS/OpenCrewBot and prepare a development plan",
+      ];
   return (
     <div className="mx-auto flex min-h-full max-w-lg flex-col items-center justify-center px-6 pt-16 pb-8 text-center">
       {bot ? <BotAvatar bot={bot} size={84} /> : <RoomAvatar colors={members.map((m) => m.color)} size={84} />}
@@ -115,7 +119,13 @@ function EmptyState({ bot, room, members, onPick }: { bot?: Bot; room?: Room; me
       {room && (
         <p className="mt-3 text-[13px] leading-relaxed text-faint">
           @mention a bot to choose who answers. Otherwise{" "}
-          {room.responder === "auto" ? "Jev routes the message" : room.responder === "lead" ? "the lead answers" : "everyone answers"}.
+          {room.responder === "chief_of_staff"
+            ? "Chief of Staff decomposes complex goals into parallel tasks"
+            : room.responder === "auto"
+              ? "Chief of Staff / Jev routes the message"
+              : room.responder === "lead"
+                ? "the lead answers"
+                : "everyone answers"}.
         </p>
       )}
       <div className="mt-7 flex flex-wrap justify-center gap-2">

@@ -10,17 +10,17 @@ export interface AppState {
   rooms: Room[];
   models: ModelOption[];
   summaries: Record<ConversationId, ConversationSummary>;
-  /** Transcripts loaded so far, keyed by conversation. */
   transcripts: Record<ConversationId, ChatMessage[]>;
   active: ConversationId | null;
-  /** Bumped when a bot's MEMORY.md changes, so an open memory editor can refresh. */
   memoryVersion: Record<string, number>;
-  /** Finished bot replies already counted toward unread badges. */
   counted: Record<string, true>;
-  /** botId → Browserbase live view of that bot's open browser. */
   liveViews: Record<string, string>;
-  /** Bumped when apps or MCP servers change, so views refetch them. */
   connectionsVersion: number;
+  tasksVersion: number;
+  approvalsVersion: number;
+  schedulesVersion: number;
+  skillsVersion: number;
+  sharedMemoryVersion: number;
 }
 
 export const initialState: AppState = {
@@ -36,6 +36,11 @@ export const initialState: AppState = {
   counted: {},
   liveViews: {},
   connectionsVersion: 0,
+  tasksVersion: 0,
+  approvalsVersion: 0,
+  schedulesVersion: 0,
+  skillsVersion: 0,
+  sharedMemoryVersion: 0,
 };
 
 export type Action =
@@ -158,6 +163,8 @@ function applyEvent(state: AppState, event: ServerEvent): AppState {
     }
     case "memory-changed":
       return { ...state, memoryVersion: { ...state.memoryVersion, [event.botId]: (state.memoryVersion[event.botId] ?? 0) + 1 } };
+    case "shared-memory-changed":
+      return { ...state, sharedMemoryVersion: state.sharedMemoryVersion + 1 };
     case "browser-session": {
       const liveViews = { ...state.liveViews };
       if (event.liveUrl) liveViews[event.botId] = event.liveUrl;
@@ -166,9 +173,16 @@ function applyEvent(state: AppState, event: ServerEvent): AppState {
     }
     case "connections-changed":
       return { ...state, connectionsVersion: state.connectionsVersion + 1 };
+    case "tasks-changed":
+      return { ...state, tasksVersion: state.tasksVersion + 1 };
+    case "approvals-changed":
+      return { ...state, approvalsVersion: state.approvalsVersion + 1 };
+    case "schedules-changed":
+      return { ...state, schedulesVersion: state.schedulesVersion + 1 };
+    case "skills-changed":
+      return { ...state, skillsVersion: state.skillsVersion + 1 };
     case "bots-changed":
     case "rooms-changed":
-      // The provider refetches the bootstrap payload for these.
       return state;
   }
 }

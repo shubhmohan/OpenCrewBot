@@ -1,7 +1,22 @@
 "use client";
 
 import clsx from "clsx";
-import { MoreHorizontal, PanelLeft, Pin, Plug, Plus, Search, Settings, X } from "lucide-react";
+import {
+  Activity,
+  BookOpen,
+  CalendarClock,
+  Cpu,
+  ListChecks,
+  MoreHorizontal,
+  PanelLeft,
+  Pin,
+  Plug,
+  Plus,
+  Search,
+  Settings,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/client/api";
 import { timeLabel } from "@/lib/client/format";
@@ -263,9 +278,61 @@ export function Sidebar() {
         </div>
       </header>
 
-      <div className="flex flex-col items-center pt-1 pb-5">
-        <Mascot color="#f4f4f4" size={60} />
-        <span className="mt-2 text-[14px] font-medium">OpenCrewBot</span>
+      <div className="flex flex-col items-center pt-1 pb-3">
+        <Mascot color="#f4f4f4" size={54} />
+        <span className="mt-1.5 text-[14px] font-semibold tracking-tight">OpenCrewBot 2.0</span>
+        <span className="text-[11px] text-faint">Autonomous AI Workforce</span>
+      </div>
+
+      <div className="grid grid-cols-3 gap-1.5 px-3 pb-3">
+        <button
+          type="button"
+          onClick={() => setPanel({ kind: "tasks" })}
+          className="flex items-center justify-center gap-1 rounded-xl bg-raised px-2 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line hover:bg-raised-2"
+          title="Task Execution Dashboard & History"
+        >
+          <ListChecks size={13} className="text-accent" /> Tasks
+        </button>
+        <button
+          type="button"
+          onClick={() => setPanel({ kind: "approvals" })}
+          className="flex items-center justify-center gap-1 rounded-xl bg-raised px-2 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line hover:bg-raised-2"
+          title="Approval Centre & Audit Log"
+        >
+          <ShieldAlert size={13} className="text-warn" /> Approvals
+        </button>
+        <button
+          type="button"
+          onClick={() => setPanel({ kind: "memory" })}
+          className="flex items-center justify-center gap-1 rounded-xl bg-raised px-2 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line hover:bg-raised-2"
+          title="Multi-Scope Memory Manager"
+        >
+          <BookOpen size={13} className="text-ok" /> Memory
+        </button>
+        <button
+          type="button"
+          onClick={() => setPanel({ kind: "skills" })}
+          className="flex items-center justify-center gap-1 rounded-xl bg-raised px-2 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line hover:bg-raised-2"
+          title="Skills & Tools Ecosystem"
+        >
+          <Cpu size={13} className="text-[#a78bfa]" /> Skills
+        </button>
+        <button
+          type="button"
+          onClick={() => setPanel({ kind: "schedules" })}
+          className="flex items-center justify-center gap-1 rounded-xl bg-raised px-2 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line hover:bg-raised-2"
+          title="Scheduled AI Workflows"
+        >
+          <CalendarClock size={13} className="text-[#38bdf8]" /> Schedules
+        </button>
+        <button
+          type="button"
+          onClick={() => setPanel({ kind: "integrations" })}
+          className="flex items-center justify-center gap-1 rounded-xl bg-raised px-2 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line hover:bg-raised-2"
+          title="Integrations, Artifacts & Cost Ledger"
+        >
+          <Activity size={13} className="text-ok" /> Live/Cost
+        </button>
       </div>
 
       {searching && (
