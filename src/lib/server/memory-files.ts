@@ -14,8 +14,8 @@ import { PROJECT_MEMORY_DIR, ROOM_MEMORY_DIR, SHARED_MEMORY_DIR, WORKSPACES_DIR 
 import { saveMemoryProvenance } from "./db";
 import { publish } from "./bus";
 
-/** How much of MEMORY.md goes into the prompt. The file itself can be longer. */
-export const MEMORY_PROMPT_LIMIT = { lines: 200, bytes: 16 * 1024 };
+/** How much of MEMORY.md goes into the prompt. Tuned for fast TTFT without losing accuracy. */
+export const MEMORY_PROMPT_LIMIT = { lines: 80, bytes: 6 * 1024 };
 
 function safeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, "") || "default";
@@ -235,7 +235,8 @@ export function sharedMemoryForPrompt(roomId?: string): string {
 
   for (const [scopeKey, heading] of scopes) {
     const doc = readScopedMemory(scopeKey);
-    const trimmed = doc.content.trim().split("\n").slice(0, 60).join("\n");
+    const lines = doc.content.trim().split("\n").filter(Boolean);
+    const trimmed = (lines.length > 20 ? [...lines.slice(0, 2), ...lines.slice(-18)] : lines).join("\n");
     if (trimmed) blocks.push(`### ${heading}\n${trimmed}`);
   }
   return blocks.join("\n\n");

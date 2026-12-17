@@ -8,7 +8,7 @@ import { publish } from "./bus";
 import { cancelPendingApprovalsForPlan } from "./approvals";
 import { getBot, getTaskPlan, listBots, listTaskPlans, saveTaskPlan } from "./db";
 import { appendScopedMemory, memoryForPrompt, sharedMemoryForPrompt } from "./memory-files";
-import { recordUsage, resolveModelRoute } from "./models";
+import { isFailoverError, markModelFailed, recordUsage, resolveModelCandidates, tunedProviderOptions } from "./models";
 import { systemPrompt } from "./prompt";
 import { matchSkillsForTask } from "./skills";
 import { buildTools } from "./tools";
@@ -63,7 +63,8 @@ async function executeTaskNode(plan: TaskPlan, node: TaskNode, bot: Bot, control
   const skills = await matchSkillsForTask(`${node.title} ${node.description}`, bot.skills, 2);
   node.skillsUsed = skills.map((s) => s.id);
 
-  const route = resolveModelRoute(bot, node.complexity);
+  const candidates = resolveModelCandidates(bot, node.complexity);
+  const route = candidates[0];
   node.modelUsed = route.modelId;
   node.providerUsed = route.provider;
 
@@ -84,50 +85,84 @@ async function executeTaskNode(plan: TaskPlan, node: TaskNode, bot: Bot, control
 
   const ac = new AbortController();
   control.controllers.add(ac);
-  const timer = setTimeout(() => ac.abort(new Error(`Task timed out after ${node.timeoutMs}ms`)), node.timeoutMs);
+  const effectiveTimeout = route.provider === "local" ? Math.max(node.timeoutMs, 90_000) : node.timeoutMs;
+  const timer = setTimeout(() => ac.abort(new Error(`Task timed out after ${effectiveTimeout}ms`)), effectiveTimeout);
 
   try {
-    // 1. Live LLM execution path when a provider key / local endpoint is configured
-    if (!route.isMock) {
+    // 1. Live LLM execution path with automatic multi-provider failover (429/402/quota/outage)
+    const liveCandidates = candidates.filter((c) => !c.isMock);
+    if (liveCandidates.length > 0) {
       const builtIn = buildTools(bot);
-      const agent = new Agent({
-        id: `exec-${bot.id}-${node.id}`,
-        name: bot.name,
-        instructions: systemPrompt(bot, builtIn.capabilities, builtIn.instructions, { roomId, skills }),
-        model: route.mastraSpec as never,
-        tools: builtIn.tools,
-      });
+      const isConsolidation = /consolidat|synthesi|verify/i.test(node.title);
+      const stepBudget = isConsolidation || node.complexity === "fast" ? 3 : 5;
+      let lastErr: unknown;
 
-      const res = await agent.generate(contextBlock, {
-        abortSignal: ac.signal,
-        maxSteps: 6,
-      });
+      for (let idx = 0; idx < liveCandidates.length; idx++) {
+        const candidate = liveCandidates[idx];
+        node.modelUsed = candidate.modelId;
+        node.providerUsed = candidate.provider;
 
-      const inTok = (res.usage as { promptTokens?: number; inputTokens?: number } | undefined)?.promptTokens ??
-        (res.usage as { inputTokens?: number } | undefined)?.inputTokens ??
-        320;
-      const outTok = (res.usage as { completionTokens?: number; outputTokens?: number } | undefined)?.completionTokens ??
-        (res.usage as { outputTokens?: number } | undefined)?.outputTokens ??
-        240;
+        try {
+          const agent = new Agent({
+            id: `exec-${bot.id}-${node.id}-${idx}`,
+            name: bot.name,
+            instructions: systemPrompt(bot, builtIn.capabilities, builtIn.instructions, { roomId, skills }),
+            model: candidate.mastraSpec as never,
+            tools: builtIn.tools,
+          });
 
-      const rec = await recordUsage({
-        botId: bot.id,
-        botName: bot.name,
-        model: route.modelId,
-        provider: route.provider,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        planId: plan.id,
-        taskId: node.id,
-      });
+          const res = await agent.generate(contextBlock, {
+            abortSignal: ac.signal,
+            maxSteps: stepBudget,
+            modelSettings: { temperature: 0.25 },
+            providerOptions: tunedProviderOptions(node.complexity) as never,
+          });
 
-      node.tokensUsed = (node.tokensUsed ?? 0) + inTok + outTok;
-      node.costUsd = (node.costUsd ?? 0) + rec.costUsd;
-      plan.totalTokens += inTok + outTok;
-      plan.totalCostUsd = Number((plan.totalCostUsd + rec.costUsd).toFixed(6));
-      node.mode = "live";
-      node.output = res.text || "Completed task.";
-      return;
+          const inTok =
+            (res.usage as { promptTokens?: number; inputTokens?: number } | undefined)?.promptTokens ??
+            (res.usage as { inputTokens?: number } | undefined)?.inputTokens ??
+            320;
+          const outTok =
+            (res.usage as { completionTokens?: number; outputTokens?: number } | undefined)?.completionTokens ??
+            (res.usage as { outputTokens?: number } | undefined)?.outputTokens ??
+            240;
+
+          const rec = await recordUsage({
+            botId: bot.id,
+            botName: bot.name,
+            model: candidate.modelId,
+            provider: candidate.provider,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            planId: plan.id,
+            taskId: node.id,
+          });
+
+          node.tokensUsed = (node.tokensUsed ?? 0) + inTok + outTok;
+          node.costUsd = (node.costUsd ?? 0) + rec.costUsd;
+          plan.totalTokens += inTok + outTok;
+          plan.totalCostUsd = Number((plan.totalCostUsd + rec.costUsd).toFixed(6));
+          node.mode = "live";
+          node.output = res.text || "Completed task.";
+          return;
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (ac.signal.aborted && /cancelled/i.test(msg)) throw err;
+          if (isFailoverError(msg) && idx < liveCandidates.length - 1) {
+            markModelFailed(candidate.modelId, candidate.provider, msg);
+            addCollabNote(
+              node,
+              bot,
+              "challenge",
+              `Model ${candidate.modelId} failed (${msg.slice(0, 120)}); failing over to ${liveCandidates[idx + 1].modelId}.`,
+            );
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastErr;
     }
 
     // 2. Deterministic real-tool execution path in Mock Mode (zero fake numbers; executes real tools!)

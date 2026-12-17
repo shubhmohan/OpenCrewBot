@@ -13,9 +13,40 @@ const price = (n: number | null) => (n === null ? "–" : `$${Number(n.toFixed(2
 
 /** Three starting points, picked from whatever the live catalog has. */
 const SUGGESTIONS: { tag: string; why: string; ids: string[] }[] = [
-  { tag: "Fastest", why: "Quick replies for the lowest cost", ids: ["nvidia/Nemotron-3_5-Lightning", "deepseek-ai/DeepSeek-V4-Flash-0731"] },
-  { tag: "Best all-rounder", why: "Good tool use, 1M context, low price", ids: ["MiniMaxAI/MiniMax-M3", "zai-org/GLM-5.3-Flash"] },
-  { tag: "Strongest", why: "Hard research, planning and code", ids: ["Qwen/Qwen3.5-397B-A17B", "deepseek-ai/DeepSeek-V4-Pro", "zai-org/GLM-5.3"] },
+  {
+    tag: "Fastest",
+    why: "Quick replies & low latency",
+    ids: [
+      "google/gemini-2.5-flash",
+      "groq/llama-3.3-70b-versatile",
+      "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "openrouter/nvidia/nemotron-3.5-lightning:free",
+      "nvidia/Nemotron-3_5-Lightning",
+      "deepseek-ai/DeepSeek-V4-Flash-0731",
+    ],
+  },
+  {
+    tag: "Best all-rounder",
+    why: "Strong tool use & accuracy at $0 / low cost",
+    ids: [
+      "openrouter/z-ai/glm-5.3:free",
+      "openrouter/openrouter/free",
+      "openrouter/google/gemma-4-31b-it:free",
+      "MiniMaxAI/MiniMax-M3",
+      "openai/gpt-4.1-mini",
+    ],
+  },
+  {
+    tag: "Strongest",
+    why: "Complex research, planning and code",
+    ids: [
+      "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+      "openrouter/nvidia/nemotron-3.5-super-vl:free",
+      "google/gemini-2.5-pro",
+      "Qwen/Qwen3.5-397B-A17B",
+      "deepseek-ai/DeepSeek-V4-Pro",
+    ],
+  },
 ];
 
 function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: string) => void; onClose: () => void }) {
@@ -29,9 +60,12 @@ function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: s
 
   const suggestions = useMemo(
     () =>
-      SUGGESTIONS.map((s) => ({ ...s, model: s.ids.map((id) => state.models.find((m) => m.id === id)).find(Boolean) })).filter(
-        (s): s is (typeof SUGGESTIONS)[number] & { model: ModelOption } => Boolean(s.model),
-      ),
+      SUGGESTIONS.map((s) => ({
+        ...s,
+        model:
+          s.ids.map((id) => state.models.find((m) => m.id === id && m.live)).find(Boolean) ??
+          s.ids.map((id) => state.models.find((m) => m.id === id)).find(Boolean),
+      })).filter((s): s is (typeof SUGGESTIONS)[number] & { model: ModelOption } => Boolean(s.model)),
     [state.models],
   );
 
@@ -39,7 +73,7 @@ function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: s
     const q = query.trim().toLowerCase();
     return state.models
       .filter((m) => (!toolsOnly || m.tools) && (!q || `${m.id} ${m.label} ${m.provider}`.toLowerCase().includes(q)))
-      .sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
+      .sort((a, b) => Number(b.live) - Number(a.live) || a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
   }, [state.models, query, toolsOnly]);
 
   // Keep the keyboard-highlighted row in view.

@@ -27,7 +27,7 @@ function startServer() {
   const nextBin = resolve(ROOT, "node_modules", "next", "dist", "bin", "next");
   const child = spawn(process.execPath, [nextBin, "start", "-H", "127.0.0.1", "-p", String(PORT)], {
     cwd: ROOT,
-    env: { ...process.env, OPENCREWBOT_DATA_DIR: DATA_DIR },
+    env: { ...process.env, OPENCREWBOT_DATA_DIR: DATA_DIR, OPENCREWBOT_MOCK: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = "";

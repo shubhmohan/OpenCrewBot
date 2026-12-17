@@ -50,6 +50,8 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
           <KeyRow name="OpenAI" envVar="OPENAI_API_KEY" ok={Boolean(status?.keys.openai)} what="GPT-4.1, GPT-4o, and o4-mini reasoning models." href="https://platform.openai.com" />
           <KeyRow name="Anthropic" envVar="ANTHROPIC_API_KEY" ok={Boolean(status?.keys.anthropic)} what="Claude Haiku, Sonnet, and Opus models." href="https://console.anthropic.com" />
           <KeyRow name="Google Gemini" envVar="GOOGLE_GENERATIVE_AI_API_KEY" ok={Boolean(status?.keys.google)} what="Gemini 2.5 Flash & Pro models." href="https://aistudio.google.com" />
+          <KeyRow name="OpenRouter" envVar="OPENROUTER_API_KEY" ok={Boolean(status?.keys.openrouter)} what="300+ hosted & :free models via openrouter.ai." href="https://openrouter.ai/keys" />
+          <KeyRow name="Groq" envVar="GROQ_API_KEY" ok={Boolean(status?.keys.groq)} what="Ultra-fast inference for Llama 3.3 70B & Qwen models." href="https://console.groq.com/keys" />
           <KeyRow name="Local Endpoint (Ollama/vLLM)" envVar="LOCAL_LLM_URL" ok={Boolean(status?.keys.local)} what="Any local OpenAI-compatible inference server." href="https://ollama.com" />
           <KeyRow name="GitHub API" envVar="GITHUB_TOKEN" ok={Boolean(status?.keys.github)} what="Higher GitHub API limits and gated issue/PR creation." href="https://github.com/settings/tokens" />
           <KeyRow name="Tavily" envVar="TAVILY_API_KEY" ok={Boolean(status?.keys.tavily)} what="Web search and deep site crawling (web_fetch works without a key)." href="https://app.tavily.com" />

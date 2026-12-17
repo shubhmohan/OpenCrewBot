@@ -1,7 +1,7 @@
 // Multi-Model Intelligence (Module J):
-// Supports Nebius Token Factory, OpenAI, Anthropic, Google Gemini, OpenRouter,
+// Supports Nebius Token Factory, OpenAI, Anthropic, Google Gemini, OpenRouter (incl. live :free models),
 // Groq, local OpenAI-compatible endpoints (Ollama/vLLM/LM Studio), and Mock Mode.
-// Includes task-based routing, fallback chains, and persistent token/cost tracking.
+// Includes complexity-aware routing, per-model & per-provider cooldown failover, and token/cost tracking.
 import { randomUUID } from "node:crypto";
 import type { Bot, ModelOption, ModelProvider, TaskComplexity, UsageRecord, UsageSummary } from "@/lib/shared/types";
 import { activeProviders, keys } from "./config";
@@ -44,11 +44,23 @@ const STATIC: Row[] = [
   // Google Gemini
   ["google/gemini-2.5-flash", "google", 1048576, true, true, true, 0.15, 0.6, "fast"],
   ["google/gemini-2.5-pro", "google", 1048576, true, true, true, 1.25, 10.0, "strong"],
-  // OpenRouter & Groq
-  ["openrouter/anthropic/claude-sonnet-4.5", "openrouter", 200000, true, true, true, 3.0, 15.0, "balanced"],
+  // OpenRouter Free Tier (verified fast & tool-capable live models first) + Paid
+  ["openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "openrouter", 256000, true, true, false, 0, 0, "fast"],
+  ["openrouter/z-ai/glm-5.3:free", "openrouter", 1048576, true, true, false, 0, 0, "balanced"],
+  ["openrouter/openrouter/free", "openrouter", 200000, true, true, false, 0, 0, "balanced"],
+  ["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "openrouter", 1000000, true, true, false, 0, 0, "strong"],
+  ["openrouter/nvidia/nemotron-3.5-super-vl:free", "openrouter", 1000000, true, true, true, 0, 0, "strong"],
+  ["openrouter/nvidia/nemotron-3.5-lightning:free", "openrouter", 1000000, true, true, false, 0, 0, "fast"],
+  ["openrouter/recursive/flint-v1.1:free", "openrouter", 262144, true, true, false, 0, 0, "balanced"],
+  ["openrouter/google/gemma-4-26b-a4b-it:free", "openrouter", 262144, true, true, true, 0, 0, "fast"],
+  ["openrouter/google/gemma-4-31b-it:free", "openrouter", 262144, true, true, true, 0, 0, "balanced"],
+  ["openrouter/liquid/lfm-3-1.7b:free", "openrouter", 262144, true, true, false, 0, 0, "fast"],
+  ["openrouter/anthropic/claude-sonnet-4.5", "openrouter", 200000, true, true, true, 3.0, 15.0, "strong"],
+  // Groq
   ["groq/llama-3.3-70b-versatile", "groq", 128000, true, false, false, 0.59, 0.79, "fast"],
+  ["groq/openai/gpt-oss-120b", "groq", 131072, true, true, false, 0.15, 0.75, "strong"],
   // Local / Ollama / vLLM / LM Studio
-  [`local/${process.env.LOCAL_LLM_MODEL || "llama3.2"}`, "local", 128000, true, false, false, 0, 0, "balanced", true],
+  [`local/${process.env.LOCAL_LLM_MODEL || "llama3.2"}`, "local", 32768, true, false, false, 0, 0, "balanced", true],
   // Built-in intelligent Mock Model
   ["mock/opencrewbot-2.0-sim", "mock", 128000, true, true, false, 0, 0, "balanced", true],
 ];
@@ -59,6 +71,7 @@ function label(id: string): string {
 }
 
 function providerConfigured(provider: ModelProvider): boolean {
+  if (process.env.OPENCREWBOT_MOCK === "1") return provider === "mock";
   switch (provider) {
     case "nebius":
       return keys.nebius();
@@ -85,7 +98,6 @@ export function inferProviderFromModel(modelId: string, explicit?: ModelProvider
   if (modelId.startsWith("openai/")) return "openai";
   if (modelId.startsWith("anthropic/")) return "anthropic";
   if (modelId.startsWith("google/")) {
-    // google/gemma-3-27b-it is hosted on Nebius unless gemini
     return modelId.includes("gemini") ? "google" : "nebius";
   }
   if (modelId.startsWith("openrouter/")) return "openrouter";
@@ -121,6 +133,7 @@ interface LiveModel {
   architecture?: { modality?: string };
   pricing?: { prompt?: string; completion?: string };
   supported_features?: string[] | null;
+  supported_parameters?: string[] | null;
   status?: string | null;
 }
 
@@ -133,7 +146,7 @@ async function fetchLiveNebius(): Promise<ModelOption[]> {
   try {
     const res = await fetch("https://api.tokenfactory.nebius.com/v1/models?verbose=true", {
       headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) return [];
     const json = (await res.json()) as { data?: LiveModel[] };
@@ -168,13 +181,89 @@ async function fetchLiveNebius(): Promise<ModelOption[]> {
   }
 }
 
+async function fetchLiveOpenRouter(): Promise<ModelOption[]> {
+  if (!keys.openrouter()) return [];
+  try {
+    const res = await fetch("https://openrouter.ai/api/v1/models", {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { data?: LiveModel[] };
+    const known = new Map(staticOptions.map((o) => [o.id, o]));
+    const options: ModelOption[] = [];
+    for (const m of json.data ?? []) {
+      const isFree =
+        m.id.endsWith(":free") ||
+        m.id === "openrouter/free" ||
+        (m.pricing?.prompt !== undefined && Number(m.pricing.prompt) === 0 && Number(m.pricing.completion ?? 0) === 0);
+      if (!isFree) continue;
+      if (m.id.startsWith("~") || m.id.includes("lyria") || m.id.includes("scaledown/toolcall")) continue;
+      const params = new Set(m.supported_parameters ?? []);
+      if (!params.has("tools")) continue;
+      const fullId = `openrouter/${m.id}`;
+      const base = known.get(fullId);
+      const isFast = /lightning|nano|mini|1\.7b|26b|free$/i.test(m.id);
+      const isStrong = /ultra|550b|super|glm-5/i.test(m.id);
+      options.push({
+        id: fullId,
+        label: base?.label ?? `${m.name || label(m.id)} (Free)`,
+        provider: "openrouter",
+        providerId: "openrouter",
+        context: m.context_length ?? base?.context ?? 128000,
+        tools: true,
+        reasoning: params.has("reasoning"),
+        vision: (m.architecture?.modality ?? "").includes("image"),
+        inputPerM: 0,
+        outputPerM: 0,
+        live: true,
+        tier: base?.tier ?? (isStrong ? "strong" : isFast ? "fast" : "balanced"),
+      });
+    }
+    return options;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchLiveLocal(): Promise<ModelOption[]> {
+  const baseUrl = process.env.LOCAL_LLM_URL?.replace(/\/$/, "");
+  if (!baseUrl) return [];
+  try {
+    const res = await fetch(`${baseUrl}/models`, {
+      headers: process.env.LOCAL_LLM_API_KEY ? { Authorization: `Bearer ${process.env.LOCAL_LLM_API_KEY}` } : undefined,
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { data?: Array<{ id: string }> };
+    return (json.data ?? []).map((m) => ({
+      id: `local/${m.id}`,
+      label: `${m.id} (Local)`,
+      provider: "local",
+      providerId: "local" as const,
+      context: 32768,
+      tools: true,
+      reasoning: m.id.includes("qwen3") || m.id.includes("r1"),
+      vision: false,
+      inputPerM: 0,
+      outputPerM: 0,
+      live: true,
+      isLocal: true,
+      tier: "balanced" as const,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function listModels(fresh = false): Promise<ModelOption[]> {
   const cached = g.__opencrewbotModels;
   if (!fresh && cached && Date.now() - cached.at < LIVE_TTL_MS) return cached.options;
-  const liveNebius = await fetchLiveNebius();
+  const [liveNebius, liveOpenRouter, liveLocal] = await Promise.all([fetchLiveNebius(), fetchLiveOpenRouter(), fetchLiveLocal()]);
   const byId = new Map<string, ModelOption>();
   for (const s of staticOptions) byId.set(s.id, { ...s, live: s.providerId === "mock" ? false : providerConfigured(s.providerId ?? "nebius") });
   for (const n of liveNebius) byId.set(n.id, n);
+  for (const o of liveOpenRouter) byId.set(o.id, o);
+  for (const l of liveLocal) byId.set(l.id, l);
   const options = [...byId.values()].sort(
     (a, b) => Number(b.live) - Number(a.live) || Number(b.tools) - Number(a.tools) || a.id.localeCompare(b.id),
   );
@@ -215,67 +304,181 @@ export interface ResolvedModelRoute {
   mastraSpec: string | { id: `${string}/${string}`; url: string; apiKey?: string };
 }
 
-/** Resolve primary or fallback model for a bot, respecting configured providers and local endpoints. */
-export function resolveModelRoute(bot: Pick<Bot, "model" | "provider" | "fallbackModel">, complexity?: TaskComplexity): ResolvedModelRoute {
-  const candidates: Array<{ modelId: string; provider: ModelProvider; fallback: boolean }> = [];
-  const primaryProvider = inferProviderFromModel(bot.model, bot.provider);
-  candidates.push({ modelId: bot.model, provider: primaryProvider, fallback: false });
+interface Cooldown {
+  until: number;
+  reason: string;
+}
 
-  if (bot.fallbackModel) {
-    candidates.push({ modelId: bot.fallbackModel, provider: inferProviderFromModel(bot.fallbackModel), fallback: true });
+const gCooldowns = globalThis as unknown as {
+  __opencrewbotProviderCooldowns?: Map<ModelProvider, Cooldown>;
+  __opencrewbotModelCooldowns?: Map<string, Cooldown>;
+};
+const providerCooldowns = (gCooldowns.__opencrewbotProviderCooldowns ??= new Map());
+const modelCooldowns = (gCooldowns.__opencrewbotModelCooldowns ??= new Map());
+
+export function isFailoverError(message: string): boolean {
+  return /\b(400|401|402|403|404|429|500|502|503|504)\b|rate\s*limit|too many requests|quota|credit|insufficient|billing|balance|exceeded|overloaded|timeout|econnrefused|fetch failed|unavailable|no endpoints/i.test(
+    message,
+  );
+}
+
+/** Cool down a specific failing model (429/404/upstream saturation) or whole provider (401/402/ECONNREFUSED). */
+export function markModelFailed(modelId: string, provider: ModelProvider, reason: string): void {
+  if (provider === "mock") return;
+  const isAccountOrConnection = /\b(401|402|403)\b|credit|insufficient|billing|balance|invalid api key|econnrefused/i.test(reason);
+  if (isAccountOrConnection) {
+    markProviderFailed(provider, reason);
+    return;
   }
+  const ttlMs = /\b(404|429)\b|rate\s*limit|too many requests|no endpoints/i.test(reason) ? 2 * 60_000 : 60_000;
+  modelCooldowns.set(modelId, { until: Date.now() + ttlMs, reason: reason.slice(0, 200) });
+}
 
-  // Automatic fallback to any active configured provider
-  for (const row of staticOptions) {
-    const p = row.providerId ?? "nebius";
-    if (p !== "mock" && providerConfigured(p)) {
-      if (!complexity || row.tier === complexity || row.tier === "balanced") {
-        candidates.push({ modelId: row.id, provider: p, fallback: true });
-      }
-    }
+export function markProviderFailed(provider: ModelProvider, reason: string): void {
+  if (provider === "mock") return;
+  const isBillingOrAuth = /\b(401|402|403)\b|credit|insufficient|billing|balance|quota|invalid api key/i.test(reason);
+  const isRateLimit = /\b429\b|rate\s*limit|too many requests/i.test(reason);
+  const ttlMs = isBillingOrAuth ? 10 * 60_000 : isRateLimit ? 2 * 60_000 : 60_000;
+  providerCooldowns.set(provider, { until: Date.now() + ttlMs, reason: reason.slice(0, 200) });
+}
+
+export function getProviderCooldowns(): Record<string, { until: string; reason: string }> {
+  const now = Date.now();
+  const out: Record<string, { until: string; reason: string }> = {};
+  for (const [provider, cd] of providerCooldowns.entries()) {
+    if (cd.until > now) out[provider] = { until: new Date(cd.until).toISOString(), reason: cd.reason };
+    else providerCooldowns.delete(provider);
   }
+  for (const [modelId, cd] of modelCooldowns.entries()) {
+    if (cd.until > now) out[`model:${modelId}`] = { until: new Date(cd.until).toISOString(), reason: cd.reason };
+    else modelCooldowns.delete(modelId);
+  }
+  return out;
+}
 
-  for (const c of candidates) {
-    if (c.provider === "mock") continue;
-    if (!providerConfigured(c.provider)) continue;
+function isCoolingDown(modelId: string, provider: ModelProvider): boolean {
+  const now = Date.now();
+  const pCd = providerCooldowns.get(provider);
+  if (pCd) {
+    if (pCd.until > now) return true;
+    providerCooldowns.delete(provider);
+  }
+  const mCd = modelCooldowns.get(modelId);
+  if (mCd) {
+    if (mCd.until > now) return true;
+    modelCooldowns.delete(modelId);
+  }
+  return false;
+}
 
-    if (c.provider === "local") {
-      const localName = c.modelId.replace(/^local\//, "") || process.env.LOCAL_LLM_MODEL || "llama3.2";
-      return {
-        provider: "local",
-        modelId: `local/${localName}`,
-        isMock: false,
-        fallbackUsed: c.fallback,
-        mastraSpec: {
-          id: `openai/${localName}`,
-          url: process.env.LOCAL_LLM_URL || "http://127.0.0.1:11434/v1",
-          apiKey: process.env.LOCAL_LLM_API_KEY || "ollama",
-        },
-      };
-    }
-
-    const mastraId =
-      c.provider === "nebius" && !c.modelId.startsWith("nebius/")
-        ? `nebius/${c.modelId}`
-        : c.modelId.includes("/")
-          ? c.modelId
-          : `${c.provider}/${c.modelId}`;
-
+function buildRouteForCandidate(c: { modelId: string; provider: ModelProvider; fallback: boolean }): ResolvedModelRoute {
+  if (c.provider === "local") {
+    const localName =
+      (c.fallback ? process.env.LOCAL_LLM_MODEL : undefined) ||
+      c.modelId.replace(/^local\//, "") ||
+      process.env.LOCAL_LLM_MODEL ||
+      "llama3.2";
     return {
-      provider: c.provider,
-      modelId: c.modelId,
+      provider: "local",
+      modelId: `local/${localName}`,
       isMock: false,
       fallbackUsed: c.fallback,
-      mastraSpec: mastraId,
+      mastraSpec: {
+        id: `openai/${localName}`,
+        url: process.env.LOCAL_LLM_URL || "http://127.0.0.1:11434/v1",
+        apiKey: process.env.LOCAL_LLM_API_KEY || "ollama",
+      },
     };
   }
 
+  const mastraId = c.modelId.startsWith(`${c.provider}/`) ? c.modelId : `${c.provider}/${c.modelId}`;
   return {
-    provider: "mock",
-    modelId: "mock/opencrewbot-2.0-sim",
-    isMock: true,
-    fallbackUsed: bot.provider !== "mock" && !bot.model.startsWith("mock/"),
-    mastraSpec: "mock/opencrewbot-2.0-sim",
+    provider: c.provider,
+    modelId: c.modelId,
+    isMock: false,
+    fallbackUsed: c.fallback,
+    mastraSpec: mastraId,
+  };
+}
+
+function tierPriority(tier: TaskComplexity, target: TaskComplexity = "balanced"): number {
+  if (target === "fast") return tier === "fast" ? 0 : tier === "balanced" ? 1 : tier === "code" ? 2 : 3;
+  if (target === "strong" || target === "code") return tier === target ? 0 : tier === "strong" ? 1 : tier === "balanced" ? 2 : 3;
+  return tier === "balanced" ? 0 : tier === "fast" ? 1 : tier === "strong" ? 2 : 3;
+}
+
+/** Return an ordered list of configured live model routes tuned for latency & accuracy, skipping cooled-down models/providers first. */
+export function resolveModelCandidates(
+  bot: Pick<Bot, "model" | "provider" | "fallbackModel">,
+  complexity: TaskComplexity = "balanced",
+): ResolvedModelRoute[] {
+  const raw: Array<{ modelId: string; provider: ModelProvider; fallback: boolean }> = [];
+  const primaryProvider = inferProviderFromModel(bot.model, bot.provider);
+  raw.push({ modelId: bot.model, provider: primaryProvider, fallback: false });
+
+  if (bot.fallbackModel) {
+    raw.push({ modelId: bot.fallbackModel, provider: inferProviderFromModel(bot.fallbackModel), fallback: true });
+  }
+
+  // Automatic complexity-aware fallback: fast cloud models first (avoiding paid OpenRouter unless primary), then local Ollama
+  const sortedRows = staticOptions
+    .filter((r) => r.providerId !== "mock" && r.tools)
+    .filter((r) => !(r.providerId === "openrouter" && (r.inputPerM ?? 0) > 0))
+    .slice()
+    .sort((a, b) => {
+      const localDiff = Number(Boolean(a.isLocal)) - Number(Boolean(b.isLocal));
+      if (localDiff !== 0) return localDiff;
+      return tierPriority(a.tier ?? "balanced", complexity) - tierPriority(b.tier ?? "balanced", complexity);
+    });
+
+  for (const row of sortedRows) {
+    const p = row.providerId ?? "nebius";
+    if (providerConfigured(p)) {
+      raw.push({ modelId: row.id, provider: p, fallback: true });
+    }
+  }
+
+  const configured = raw.filter((c) => c.provider !== "mock" && providerConfigured(c.provider));
+  const seen = new Set<string>();
+  const healthy: ResolvedModelRoute[] = [];
+  const cooledDown: ResolvedModelRoute[] = [];
+
+  for (const c of configured) {
+    const route = buildRouteForCandidate(c);
+    const key = `${route.provider}:${route.modelId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isCoolingDown(route.modelId, route.provider)) cooledDown.push(route);
+    else healthy.push(route);
+  }
+
+  const liveRoutes = [...healthy, ...cooledDown];
+  if (liveRoutes.length) return liveRoutes;
+
+  return [
+    {
+      provider: "mock",
+      modelId: "mock/opencrewbot-2.0-sim",
+      isMock: true,
+      fallbackUsed: bot.provider !== "mock" && !bot.model.startsWith("mock/"),
+      mastraSpec: "mock/opencrewbot-2.0-sim",
+    },
+  ];
+}
+
+/** Resolve primary or fallback model for a bot, respecting configured providers, cooldowns, and local endpoints. */
+export function resolveModelRoute(bot: Pick<Bot, "model" | "provider" | "fallbackModel">, complexity: TaskComplexity = "balanced"): ResolvedModelRoute {
+  return resolveModelCandidates(bot, complexity)[0];
+}
+
+/** Provider options tuned for low latency without sacrificing accuracy on tool-calling & synthesis. */
+export function tunedProviderOptions(complexity: TaskComplexity = "balanced") {
+  const effort = complexity === "strong" || complexity === "code" ? "medium" : "low";
+  return {
+    openai: { reasoningEffort: effort },
+    google: { thinkingConfig: { thinkingBudget: complexity === "strong" ? 1024 : 256 } },
+    deepseek: { reasoningEffort: effort },
+    openrouter: { reasoning: { effort } },
   };
 }
 

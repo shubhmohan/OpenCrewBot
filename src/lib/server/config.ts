@@ -57,15 +57,16 @@ export function activeProviders(): ModelProvider[] {
   return out;
 }
 
-/** Without any live LLM provider key or local endpoint, bots run on the intelligent mock model. */
+/** Without a live LLM key (or when OPENCREWBOT_MOCK=1 for tests), bots run on the intelligent mock model. */
 export const isMock = () =>
-  !keys.nebius() &&
-  !keys.openai() &&
-  !keys.anthropic() &&
-  !keys.google() &&
-  !keys.openrouter() &&
-  !keys.groq() &&
-  !keys.local();
+  process.env.OPENCREWBOT_MOCK === "1" ||
+  (!keys.nebius() &&
+    !keys.openai() &&
+    !keys.anthropic() &&
+    !keys.google() &&
+    !keys.openrouter() &&
+    !keys.groq() &&
+    !keys.local());
 
 export function appStatus(): AppStatus {
   return {

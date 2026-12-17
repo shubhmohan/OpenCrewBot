@@ -12,7 +12,7 @@ import type { Bot, ChatMessage, ConversationId, Part, RouteNote } from "@/lib/sh
 import { MASTRA_DB_URL, OWNER_ID, isMock } from "./config";
 import { conversationGeneration, getBot, saveMessage } from "./db";
 import { publish } from "./bus";
-import { costUsd, findModel, recordUsage, resolveModelRoute } from "./models";
+import { costUsd, findModel, isFailoverError, markModelFailed, recordUsage, resolveModelCandidates, resolveModelRoute, tunedProviderOptions } from "./models";
 import { createMockModel } from "./mock-model";
 import { announceLiveView, createSession, releaseSession } from "./browserbase";
 import { recordAudit } from "./approvals";
@@ -95,7 +95,7 @@ async function createBrowser(bot: Bot): Promise<MastraBrowser | undefined> {
 
 async function buildRuntime(bot: Bot): Promise<BotRuntime> {
   const holder = { bot };
-  const memory = new Memory({ storage: state.storage, options: { lastMessages: 40 } });
+  const memory = new Memory({ storage: state.storage, options: { lastMessages: 16 } });
   const builtIn = buildTools(bot);
   const connectors = await buildConnectorTools(bot, `bot-${bot.id}-${Date.now()}`);
   const capabilities = [...builtIn.capabilities, ...connectors.capabilities];
@@ -106,6 +106,10 @@ async function buildRuntime(bot: Bot): Promise<BotRuntime> {
     model: () => {
       const route = resolveModelRoute(holder.bot);
       return route.isMock ? createMockModel(holder.bot.name, holder.bot.id) : (route.mastraSpec as never);
+    },
+    defaultOptions: {
+      modelSettings: { temperature: 0.3 },
+      providerOptions: tunedProviderOptions("balanced") as never,
     },
     tools: { ...connectors.tools, ...builtIn.tools },
     memory,
@@ -213,6 +217,8 @@ class TurnFolder {
   private resolveDone!: (m: ChatMessage) => void;
   readonly done = new Promise<ChatMessage>((r) => (this.resolveDone = r));
   finished = false;
+  allowFailover = false;
+  private resolveAttempt?: (res: { ok: boolean; reason: string; error?: string }) => void;
 
   constructor(conversationId: ConversationId, bot: Bot, route?: RouteNote) {
     const resolved = resolveModelRoute(bot);
@@ -228,6 +234,25 @@ class TurnFolder {
       provider: resolved.provider,
       route,
     };
+  }
+
+  hasText(): boolean {
+    return this.message.parts.some((p) => p.kind === "text" && p.text.trim().length > 0);
+  }
+
+  beginAttempt(modelId: string, provider: string, allowFailover: boolean): Promise<{ ok: boolean; reason: string; error?: string }> {
+    this.allowFailover = allowFailover;
+    this.message.error = undefined;
+    this.message.model = modelId === "mock/opencrewbot-2.0-sim" ? "mock" : modelId;
+    this.message.provider = provider;
+    return new Promise((resolve) => {
+      this.resolveAttempt = resolve;
+    });
+  }
+
+  setModelNotice(text: string) {
+    this.message.parts.push({ kind: "reasoning", text });
+    this.emit();
   }
 
   private emit(persist = false) {
@@ -323,9 +348,19 @@ class TurnFolder {
       }
       case "agent_end": {
         if (event.reason === "suspended") {
+          this.resolveAttempt?.({ ok: true, reason: "suspended" });
+          this.resolveAttempt = undefined;
           this.emit(true);
           break;
         }
+        const failedBeforeText = (event.reason === "error" || Boolean(this.message.error)) && !this.hasText();
+        if (this.allowFailover && failedBeforeText) {
+          this.resolveAttempt?.({ ok: false, reason: "error", error: this.message.error });
+          this.resolveAttempt = undefined;
+          break;
+        }
+        this.resolveAttempt?.({ ok: event.reason !== "error" && event.reason !== "aborted", reason: event.reason ?? "done", error: this.message.error });
+        this.resolveAttempt = undefined;
         void this.finish(event.reason === "aborted" ? "stopped" : event.reason === "error" ? "error" : "done");
         break;
       }
@@ -411,11 +446,47 @@ async function executeTurn({ bot, conversationId, content, route }: TurnRequest)
 
   let unsubscribe: (() => void) | undefined;
   try {
-    const session = await sessionFor(latest, conversationId);
-    unsubscribe = session.subscribe((event) => folder.handle(event));
-    await session.sendMessage({ content });
-    // The run settled. If no terminal event reached us and nothing waits on the
-    // person, close the turn here so it never hangs as "streaming".
+    const candidates = resolveModelCandidates(latest).filter((c) => !c.isMock);
+    const maxAttempts = Math.max(1, Math.min(6, candidates.length));
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const currentRoute = resolveModelRoute(latest);
+      const canFailover = !currentRoute.isMock && attempt < maxAttempts - 1;
+      const attemptPromise = folder.beginAttempt(currentRoute.modelId, currentRoute.provider, canFailover);
+
+      const session = await sessionFor(latest, conversationId);
+      unsubscribe?.();
+      unsubscribe = session.subscribe((event) => folder.handle(event));
+
+      try {
+        await session.sendMessage({ content });
+      } catch (sendErr) {
+        const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+        if (canFailover && !folder.hasText() && isFailoverError(msg)) {
+          markModelFailed(currentRoute.modelId, currentRoute.provider, msg);
+          const nextRoute = resolveModelRoute(latest);
+          folder.setModelNotice(`Model ${currentRoute.modelId} failed (${msg.slice(0, 90)}). Switched to ${nextRoute.modelId}.`);
+          continue;
+        }
+        throw sendErr;
+      }
+
+      const settled = await Promise.race([
+        attemptPromise,
+        new Promise<{ ok: boolean; reason: string; error?: string }>((r) =>
+          setTimeout(() => r({ ok: !folder.message.error, reason: "settled", error: folder.message.error }), 25),
+        ),
+      ]);
+      if (!settled.ok && canFailover && !folder.hasText() && settled.error && isFailoverError(settled.error)) {
+        markModelFailed(currentRoute.modelId, currentRoute.provider, settled.error);
+        const nextRoute = resolveModelRoute(latest);
+        folder.setModelNotice(`Model ${currentRoute.modelId} failed (${settled.error.slice(0, 90)}). Switched to ${nextRoute.modelId}.`);
+        continue;
+      }
+
+      break;
+    }
+
     if (!folder.finished && !folder.waitingOnPerson()) await folder.finish("done");
     return await folder.done;
   } catch (error) {

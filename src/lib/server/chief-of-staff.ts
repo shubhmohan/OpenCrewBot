@@ -11,7 +11,7 @@ import { isMock } from "./config";
 import { listBots, saveMessage, saveTaskPlan } from "./db";
 import { executeTaskPlan } from "./execution-engine";
 import { appendScopedMemory } from "./memory-files";
-import { resolveModelRoute } from "./models";
+import { resolveModelRoute, tunedProviderOptions } from "./models";
 import { matchSkillsForTask } from "./skills";
 
 const PlannedNodeSchema = z.object({
@@ -250,19 +250,24 @@ export async function createPlanFromGoal(input: {
 
   if (!isMock()) {
     try {
-      const route = resolveModelRoute(chief, "strong");
+      const route = resolveModelRoute(chief, "fast");
       if (!route.isMock) {
         const roster = bots.map((b) => `- @${b.handle} (${b.name}, ${b.title}): ${b.description}`).join("\n");
         const planner = new Agent({
           id: `chief-planner-${chief.id}`,
           name: chief.name,
           instructions:
-            "You are the Chief of Staff. Decompose the complex business goal into a DAG of 3–7 specialized tasks. Mark independent tasks with empty dependsOn and the same parallelGroup so they run in parallel. End with a consolidation task assigned to yourself.",
+            "You are the Chief of Staff. Decompose the complex business goal into a DAG of 3–6 specialized tasks. Mark independent tasks with empty dependsOn and the same parallelGroup so they run in parallel. End with a consolidation task assigned to yourself.",
           model: route.mastraSpec as never,
         });
         const res = await planner.generate(
           `Available agents:\n${roster}\n\nGoal: ${input.goal}`,
-          { structuredOutput: { schema: PlanDraftSchema } },
+          {
+            structuredOutput: { schema: PlanDraftSchema },
+            abortSignal: AbortSignal.timeout(12_000),
+            modelSettings: { temperature: 0.1 },
+            providerOptions: tunedProviderOptions("fast") as never,
+          },
         );
         if (res.object) {
           draftTitle = res.object.title;
