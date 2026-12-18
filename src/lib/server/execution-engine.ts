@@ -111,8 +111,10 @@ async function executeTaskNode(plan: TaskPlan, node: TaskNode, bot: Bot, control
             tools: builtIn.tools,
           });
 
+          const perAttemptTimeout = candidate.provider === "local" ? 90_000 : 20_000;
+          const attemptSignal = AbortSignal.any([ac.signal, AbortSignal.timeout(perAttemptTimeout)]);
           const res = await agent.generate(contextBlock, {
-            abortSignal: ac.signal,
+            abortSignal: attemptSignal,
             maxSteps: stepBudget,
             modelSettings: { temperature: 0.25 },
             providerOptions: tunedProviderOptions(node.complexity) as never,

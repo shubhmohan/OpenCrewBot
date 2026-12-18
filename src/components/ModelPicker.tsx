@@ -15,34 +15,36 @@ const price = (n: number | null) => (n === null ? "–" : `$${Number(n.toFixed(2
 const SUGGESTIONS: { tag: string; why: string; ids: string[] }[] = [
   {
     tag: "Fastest",
-    why: "Quick replies & low latency",
+    why: "Sub-second Groq LPU / fast cloud replies",
     ids: [
-      "google/gemini-2.5-flash",
-      "groq/llama-3.3-70b-versatile",
+      "groq/openai/gpt-oss-20b",
+      "groq/qwen/qwen3.8-27b",
+      "google/gemini-3.5-flash-lite",
       "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
       "openrouter/nvidia/nemotron-3.5-lightning:free",
       "nvidia/Nemotron-3_5-Lightning",
-      "deepseek-ai/DeepSeek-V4-Flash-0731",
     ],
   },
   {
     tag: "Best all-rounder",
-    why: "Strong tool use & accuracy at $0 / low cost",
+    why: "Fast reasoning, tools & accuracy",
     ids: [
-      "openrouter/z-ai/glm-5.3:free",
+      "groq/openai/gpt-oss-120b",
+      "google/gemini-3.8-flash",
       "openrouter/openrouter/free",
-      "openrouter/google/gemma-4-31b-it:free",
+      "openrouter/z-ai/glm-5.3:free",
       "MiniMaxAI/MiniMax-M3",
       "openai/gpt-4.1-mini",
     ],
   },
   {
     tag: "Strongest",
-    why: "Complex research, planning and code",
+    why: "Complex research, planning & coding",
     ids: [
+      "groq/openai/gpt-oss-120b",
       "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
       "openrouter/nvidia/nemotron-3.5-super-vl:free",
-      "google/gemini-2.5-pro",
+      "google/gemini-4-hydrogen",
       "Qwen/Qwen3.5-397B-A17B",
       "deepseek-ai/DeepSeek-V4-Pro",
     ],
@@ -53,6 +55,7 @@ function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: s
   const { state, dispatch, toast } = useApp();
   const [query, setQuery] = useState("");
   const [toolsOnly, setToolsOnly] = useState(true);
+  const [liveOnly, setLiveOnly] = useState(() => state.models.some((m) => m.live));
   const [refreshing, setRefreshing] = useState(false);
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLUListElement>(null);
@@ -72,9 +75,9 @@ function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: s
   const models = useMemo(() => {
     const q = query.trim().toLowerCase();
     return state.models
-      .filter((m) => (!toolsOnly || m.tools) && (!q || `${m.id} ${m.label} ${m.provider}`.toLowerCase().includes(q)))
+      .filter((m) => (!toolsOnly || m.tools) && (!liveOnly || m.live || !live) && (!q || `${m.id} ${m.label} ${m.provider}`.toLowerCase().includes(q)))
       .sort((a, b) => Number(b.live) - Number(a.live) || a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label));
-  }, [state.models, query, toolsOnly]);
+  }, [state.models, query, toolsOnly, liveOnly, live]);
 
   // Keep the keyboard-highlighted row in view.
   useEffect(() => {
@@ -170,12 +173,20 @@ function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: s
       )}
 
       <section>
-        <div className="mb-1.5 flex items-center justify-between">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
           <h3 className="text-[12.5px] font-medium text-mute">{query ? `${models.length} matching` : `All models (${models.length})`}</h3>
-          <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-mute select-none">
-            <input type="checkbox" checked={toolsOnly} onChange={(e) => setToolsOnly(e.target.checked)} className="accent-[var(--accent)]" />
-            Tool-capable only
-          </label>
+          <div className="flex items-center gap-3">
+            {live && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-mute select-none">
+                <input type="checkbox" checked={liveOnly} onChange={(e) => setLiveOnly(e.target.checked)} className="accent-[var(--accent)]" />
+                Live keys only
+              </label>
+            )}
+            <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-mute select-none">
+              <input type="checkbox" checked={toolsOnly} onChange={(e) => setToolsOnly(e.target.checked)} className="accent-[var(--accent)]" />
+              Tools
+            </label>
+          </div>
         </div>
         <ul ref={listRef} role="listbox" aria-label="Models" className="-mx-2">
           {models.map((m, i) => {
@@ -189,7 +200,17 @@ function ModelDialog({ value, onPick, onClose }: { value: string; onPick: (id: s
                   className={clsx("flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left", i === active && "bg-raised")}
                 >
                   <span className="min-w-0 flex-1">
-                    <span className={clsx("block truncate text-[14px]", selected ? "text-[#8db4ff]" : "text-ink")}>{m.label}</span>
+                    <span className="flex items-center gap-1.5">
+                      <span className={clsx("truncate text-[14px]", selected ? "text-[#8db4ff]" : "text-ink")}>{m.label}</span>
+                      <span
+                        className={clsx(
+                          "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                          m.live ? "bg-ok/15 text-ok" : "bg-raised-2 text-faint",
+                        )}
+                      >
+                        {m.live ? "Live" : "No key"}
+                      </span>
+                    </span>
                     <span className="mt-0.5 block truncate text-[12px] text-faint">
                       {[m.provider, `${formatContext(m.context)} context`, m.vision && "vision", m.reasoning && "reasoning", !m.tools && "no tools"].filter(Boolean).join(" · ")}
                     </span>

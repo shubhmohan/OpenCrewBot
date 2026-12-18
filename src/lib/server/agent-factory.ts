@@ -141,6 +141,7 @@ export async function createAgentFromPrompt(prompt: string): Promise<Bot> {
 
   const matchedSkills = await matchSkillsForTask(cleanPrompt, [], 3);
   const modelOption = await selectModelForComplexity(spec.complexity);
+  const fallbackOption = await selectModelForComplexity("fast");
   const existingBots = await listBots();
   const baseName = spec.name;
   let uniqueName = baseName;
@@ -157,7 +158,7 @@ export async function createAgentFromPrompt(prompt: string): Promise<Bot> {
     color: COLORS[existingBots.length % COLORS.length],
     model: modelOption.id,
     provider: modelOption.providerId,
-    fallbackModel: "deepseek-ai/DeepSeek-V4.1-Flash",
+    fallbackModel: fallbackOption.id,
     tools: spec.tools,
     skills: matchedSkills.map((s) => s.id),
     expectedOutput: spec.expectedOutput,

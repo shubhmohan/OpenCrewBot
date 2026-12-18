@@ -7,7 +7,14 @@ import { DATA_DIR } from "./config";
 import { InputError } from "./errors";
 import * as store from "./db";
 import { publish } from "./bus";
-import { DEFAULT_MODEL } from "./models";
+import {
+  DEFAULT_MODEL,
+  inferProviderFromModel,
+  isProviderConfigured,
+  normalizeModelId,
+  selectModelForComplexity,
+  staticModelTier,
+} from "./models";
 import { deleteWorkspace, ensureSharedMemoryFiles, writeMemory } from "./memory-files";
 import { forgetConversation, resetBot, runTurn, runningBots, stopConversation } from "./runtime";
 import { messagePreview } from "@/lib/shared/preview";
@@ -29,9 +36,72 @@ export function boot(): Promise<void> {
     await recoverInterruptedPlansOnBoot();
     await seedBuiltinSkills();
     await seed();
+    await repairSavedBotsOnBoot();
     startSchedulerLoop();
   })();
   return g.__opencrewbotBoot;
+}
+
+/** Sync saved bot providers with model IDs and upgrade retired or unconfigured-provider models to live configured models. */
+async function repairSavedBotsOnBoot(): Promise<void> {
+  const bots = await store.listBots();
+  const mockMode = process.env.OPENCREWBOT_MOCK === "1";
+  const pickCrossProviderFallback = async (primaryModel: string, primaryProvider: string) => {
+    const candidates: Array<"groq" | "google" | "openrouter" | "openai" | "anthropic" | "local"> = [
+      "groq",
+      "google",
+      "openrouter",
+      "openai",
+      "anthropic",
+      "local",
+    ];
+    for (const p of candidates) {
+      if (p === primaryProvider || !isProviderConfigured(p)) continue;
+      const pick = await selectModelForComplexity("fast", p).catch(() => null);
+      if (pick && pick.id !== primaryModel && pick.providerId !== "mock") return pick.id;
+    }
+    const anyPick = await selectModelForComplexity("fast").catch(() => null);
+    return anyPick && anyPick.id !== primaryModel ? anyPick.id : undefined;
+  };
+
+  for (const bot of bots) {
+    const normalizedModel = normalizeModelId(bot.model);
+    let finalModel = normalizedModel;
+    let finalProvider = inferProviderFromModel(normalizedModel, bot.provider);
+
+    if (!mockMode && finalProvider !== "mock" && !isProviderConfigured(finalProvider)) {
+      const tier = staticModelTier(normalizedModel);
+      const replacement = await selectModelForComplexity(tier).catch(() => null);
+      if (replacement && replacement.providerId && replacement.providerId !== "mock" && isProviderConfigured(replacement.providerId)) {
+        finalModel = replacement.id;
+        finalProvider = inferProviderFromModel(replacement.id);
+      }
+    }
+
+    let finalFallback = bot.fallbackModel ? normalizeModelId(bot.fallbackModel) : undefined;
+    const fbProvider = finalFallback ? inferProviderFromModel(finalFallback) : undefined;
+    const fallbackNeedsUpgrade =
+      !finalFallback ||
+      finalFallback === finalModel ||
+      (!mockMode && (!fbProvider || fbProvider === "mock" || !isProviderConfigured(fbProvider) || fbProvider === finalProvider));
+
+    if (fallbackNeedsUpgrade && !mockMode) {
+      finalFallback = (await pickCrossProviderFallback(finalModel, finalProvider)) ?? finalFallback;
+    } else if (!finalFallback) {
+      finalFallback = await selectModelForComplexity("fast")
+        .then((m) => (m.id !== finalModel ? m.id : undefined))
+        .catch(() => undefined);
+    }
+
+    if (finalModel !== bot.model || finalFallback !== bot.fallbackModel || finalProvider !== bot.provider) {
+      await store.saveBot({
+        ...bot,
+        model: finalModel,
+        provider: finalProvider,
+        fallbackModel: finalFallback,
+      });
+    }
+  }
 }
 
 async function sweepInterrupted() {
@@ -298,8 +368,14 @@ function validateBot(input: Partial<BotInput>) {
 
 export async function createBot(input: BotInput): Promise<Bot> {
   validateBot(input);
+  const model = normalizeModelId(input.model);
+  const provider = inferProviderFromModel(model, input.provider);
+  const fallbackModel = input.fallbackModel ? normalizeModelId(input.fallbackModel) : undefined;
   const bot: Bot = {
     ...input,
+    model,
+    provider,
+    fallbackModel,
     id: randomUUID().slice(0, 8),
     name: input.name.trim(),
     connections: input.connections ?? [],
@@ -336,10 +412,16 @@ export async function updateBot(id: string, patch: Partial<BotInput>): Promise<B
   const bot = await store.getBot(id);
   if (!bot) throw new InputError("That bot doesn't exist.");
   validateBot(patch);
+  const nextModel = normalizeModelId(patch.model ?? bot.model);
+  const nextProvider = inferProviderFromModel(nextModel, patch.provider ?? bot.provider);
+  const nextFallback = patch.fallbackModel !== undefined ? normalizeModelId(patch.fallbackModel) : bot.fallbackModel;
   const next: Bot = {
     ...bot,
     ...patch,
     id: bot.id,
+    model: nextModel,
+    provider: nextProvider,
+    fallbackModel: nextFallback,
     createdAt: bot.createdAt,
     tools: { ...bot.tools, ...(patch.tools ?? {}) },
     skills: patch.skills ?? bot.skills,
